@@ -5,7 +5,7 @@ use html5ever::tokenizer::{
     states::RawKind::{Rawtext, Rcdata, ScriptData},
 };
 
-use super::{MAX_TITLE, Page, Text, markup};
+use super::{MAX_TITLE_BYTES, Page, Text, markup};
 use crate::error::PageReadError;
 
 const PREFIX_BYTES: usize = 16 * 1024;
@@ -117,7 +117,7 @@ impl Head {
                 return RawData(match name {
                     "title" => {
                         if self.templates == 0 && self.title.is_none() {
-                            self.pending_title = Some(Text::new(MAX_TITLE));
+                            self.pending_title = Some(Text::new(MAX_TITLE_BYTES));
                         }
                         Rcdata
                     }

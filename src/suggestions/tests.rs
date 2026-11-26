@@ -1,3 +1,5 @@
+mod revisit;
+
 use std::sync::Mutex;
 
 use axum::{
@@ -71,6 +73,13 @@ impl Fixture {
             upstream.pages.lock().unwrap().push((name.into(), headers));
         };
         let outbound = Router::new()
+            .route("/cadence/{kind}", get(move |axum::extract::Path(kind): axum::extract::Path<String>| async move {
+                revisit::page(&kind, addr)
+            }))
+            .route("/cadence/{kind}/feed", get(move |axum::extract::Path(kind): axum::extract::Path<String>, State(upstream): State<Arc<Outbound>>, headers: HeaderMap| async move {
+                record_page(&format!("feed:{kind}"), headers, &upstream);
+                revisit::feed(&kind, addr)
+            }))
             .route("/article", get(move |State(upstream): State<Arc<Outbound>>, headers: HeaderMap| async move {
                 record_page("article", headers, &upstream);
                 Redirect::temporary("/final")
@@ -539,7 +548,7 @@ impl Fixture {
         self.suggest_fields(
             url,
             authenticated,
-            json!({"title": true, "description": true, "tags": true}),
+            json!({"title": true, "description": true, "tags": true, "revisit": true}),
         )
         .await
     }

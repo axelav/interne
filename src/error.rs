@@ -11,6 +11,7 @@ pub enum PageReadError {
     HttpStatus(u16),
     UnsupportedEncoding,
     NotHtml,
+    NotFeed,
     BodyTooLarge,
     BodyRead,
     ParserUnavailable,
@@ -67,6 +68,10 @@ impl PageReadError {
                 "The page uses an unsupported encoding.",
             ),
             NotHtml => ("not_html", "This URL does not return an HTML page."),
+            NotFeed => (
+                "not_feed",
+                "This URL does not return a readable RSS or Atom feed.",
+            ),
             BodyTooLarge => (
                 "body_too_large",
                 "This page is too large to read for suggestions.",

@@ -37,17 +37,23 @@ the cutoff with an ellipsis. Interne does not run page scripts or apply CSS.
 Pasting or editing the URL does not fetch it.
 Interne uses the page’s declared title and keeps the original link target,
 even after a redirect.
+For listings, **Suggest details** can also suggest a revisit interval from
+dated posts on the page or from a public RSS or Atom feed associated with
+that listing. It needs at least three distinct publication dates. An
+individual article does not inherit the site's posting schedule. Without
+usable dates, the current interval stays as it is. Editing either the
+duration or the unit protects both, and a suggestion never changes the link URL.
 You can edit or clear any proposed field. Retrying replaces earlier suggestions,
 including removing tags the new result no longer suggests. It keeps your edits
 and any fields the retry failed to read. Only **Save** creates the link and
-applies its tags. If the HTML exceeds the markup limit, Interne looks for a
-title and meta description near the start of the document head. It offers
-whichever it can read without fetching the page again, sending anything to
-OpenAI, or suggesting tags. A refused request, timeout, or oversized download
-still fails. You can always fill in the form and save manually.
-When reading fails, the server logs a warning with the
-failure category and, when a site refuses the request, its HTTP status. The
-warning does not include the URL, page content, or your tags.
+keeps the chosen interval and tags. If the HTML exceeds the markup limit,
+Interne looks for a title and meta description near the start of the document
+head. It offers whichever it can read without fetching the page again, sending
+anything to OpenAI, or suggesting tags or a revisit interval. A refused page
+request, timeout, or oversized download still fails. An unavailable feed
+does not prevent other suggestions. You can always fill in the form and save
+manually. Page and feed read failures log a category and, when the site
+refuses the request, its HTTP status, without the URL, content, or your tags.
 
 ## Project Structure
 
