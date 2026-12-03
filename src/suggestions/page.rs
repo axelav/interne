@@ -33,8 +33,10 @@ use super::{CONNECT_TIMEOUT, cadence, limited_body};
 const MAX_REDIRECTS: usize = 4;
 const MAX_PAGE_BODY: usize = 512 * 1024;
 const FEED_ACCEPT: &str = "application/rss+xml, application/atom+xml, application/xml, text/xml";
-const PAGE_OR_FEED_ACCEPT: &str =
-    "text/html, application/rss+xml;q=0.9, application/atom+xml;q=0.9";
+const PAGE_OR_FEED_ACCEPT: &str = concat!(
+    "text/html, application/rss+xml;q=0.9, application/atom+xml;q=0.9, ",
+    "application/xml;q=0.8, text/xml;q=0.8",
+);
 const HTML_CHARSET_SNIFF_BYTES: usize = 1024;
 const MAX_EXCERPT: usize = 6000;
 const EXCERPT_CUTOFF: &str = "…";
@@ -193,7 +195,7 @@ pub(super) async fn fetch(
 ) -> Result<Page, PageReadError> {
     let response = retrieve(client, url, PAGE_OR_FEED_ACCEPT).await?;
     let content_type = content_type(&response).ok_or(PageReadError::NotHtml)?;
-    if cadence::feed_media_type(media_type(content_type)) {
+    if feed_content_type(content_type) {
         let feed = parse_feed(response, cadence::FeedSource::Pasted { revisit }, deadline).await?;
         return Ok(Page::Read {
             title: feed.title,
@@ -209,32 +211,45 @@ pub(super) async fn fetch(
 
 pub(super) async fn feed_revisit(
     client: &Client,
-    url: Url,
+    feeds: Vec<Url>,
     listing: Url,
     page_deadline: Instant,
 ) -> Option<cadence::Revisit> {
-    // An optional feed shares the page budget, and never costs usable page details.
+    // All optional attempts share the original feed budget. Leave time for
+    // later candidates if the first host stalls.
     let deadline = page_deadline.min(Instant::now() + CONNECT_TIMEOUT);
-    let result = tokio::time::timeout_at(deadline.into(), async {
-        let response = retrieve(client, url, FEED_ACCEPT).await?;
-        let mime = media_type(content_type(&response).ok_or(PageReadError::NotFeed)?);
-        if !cadence::feed_media_type(mime)
-            && !mime.eq_ignore_ascii_case(b"application/xml")
-            && !mime.eq_ignore_ascii_case(b"text/xml")
-        {
-            return Err(PageReadError::NotFeed);
+    let listing = Arc::new(listing);
+    let count = feeds.len();
+    for (index, url) in feeds.into_iter().enumerate() {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
         }
-        parse_feed(response, cadence::FeedSource::Advertised(listing), deadline).await
-    })
-    .await
-    .unwrap_or(Err(PageReadError::Timeout));
-    match result {
-        Ok(feed) => feed.revisit,
-        Err(reason) => {
-            tracing::warn!(?reason, "Suggestion feed read failed");
-            None
+        let attempt_deadline = now + (deadline - now) / (count - index) as u32;
+        let result = tokio::time::timeout_at(attempt_deadline.into(), async {
+            let response = retrieve(client, url, FEED_ACCEPT).await?;
+            if !content_type(&response).is_some_and(feed_content_type) {
+                return Err(PageReadError::NotFeed);
+            }
+            let source = cadence::FeedSource::Advertised(Arc::clone(&listing));
+            parse_feed(response, source, attempt_deadline).await
+        })
+        .await
+        .unwrap_or(Err(PageReadError::Timeout));
+        match result {
+            Ok(feed) if feed.revisit.is_some() => return feed.revisit,
+            Ok(_) => {}
+            Err(reason) => tracing::warn!(?reason, "Suggestion feed read failed"),
         }
     }
+    None
+}
+
+fn feed_content_type(content_type: &[u8]) -> bool {
+    let mime = media_type(content_type);
+    cadence::feed_media_type(mime)
+        || mime.eq_ignore_ascii_case(b"application/xml")
+        || mime.eq_ignore_ascii_case(b"text/xml")
 }
 
 fn content_type(response: &Response) -> Option<&[u8]> {

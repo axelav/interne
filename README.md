@@ -39,9 +39,12 @@ Interne uses the page’s declared title and keeps the original link target,
 even after a redirect.
 For listings, **Suggest details** can also suggest a revisit interval from
 dated posts on the page or from a public RSS or Atom feed associated with
-that listing. It needs at least three distinct publication dates. An
-individual article does not inherit the site's posting schedule. Without
-usable dates, the current interval stays as it is. Editing either the
+that listing. It needs at least three distinct publication dates. An article
+does not inherit the cadence of related posts, and calendar dates do not
+count as publication dates. If an advertised feed is unusable, Interne can
+try up to two more within the same time budget. RSS and Atom feed URLs also
+work when pasted directly.
+Without usable dates, the current interval stays as it is. Editing either the
 duration or the unit protects both, and a suggestion never changes the link URL.
 You can edit or clear any proposed field. Retrying replaces earlier suggestions,
 including removing tags the new result no longer suggests. It keeps your edits

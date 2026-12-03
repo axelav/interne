@@ -1,6 +1,12 @@
-use std::{collections::HashSet, sync::LazyLock, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use encoding_rs::Encoding;
 use roxmltree::{Document, Node, ParsingOptions};
 use scraper::{ElementRef, Selector};
 use serde::Serialize;
@@ -10,9 +16,11 @@ use crate::models::entry::{Interval, MAX_TITLE_BYTES};
 
 const MIN_POSTS: usize = 3;
 const MAX_POSTS: usize = 64;
+const MAX_ADVERTISED_FEEDS: usize = 3;
 const MAX_FEED_NODES: u32 = 8192;
 const ATOM: &str = "http://www.w3.org/2005/Atom";
 const ATOM_THREAD: &str = "http://purl.org/syndication/thread/1.0";
+const XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 #[derive(Serialize)]
 pub(super) struct Revisit {
@@ -22,7 +30,7 @@ pub(super) struct Revisit {
 
 pub(super) enum Evidence {
     History(Revisit),
-    Advertised { feed: Url, listing: Url },
+    Advertised { feeds: Vec<Url>, listing: Url },
 }
 
 pub(super) fn feed_media_type(value: &[u8]) -> bool {
@@ -36,18 +44,6 @@ pub(super) fn html(root: ElementRef<'_>, listing: Url, deadline: Instant) -> Opt
         Selector::parse(concat!(
             "head > meta[property='og:type'][content='article' i], ",
             "head > meta[property='article:published_time']",
-        ))
-        .unwrap()
-    });
-    static ARTICLE_HEADING: LazyLock<Selector> =
-        LazyLock::new(|| Selector::parse("article h1").unwrap());
-    static POSTS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article, li").unwrap());
-    static TIMES: LazyLock<Selector> = LazyLock::new(|| Selector::parse("time[datetime]").unwrap());
-    static LINKS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
-    static POST_LINK: LazyLock<Selector> = LazyLock::new(|| {
-        Selector::parse(concat!(
-            "a[rel~='bookmark' i][href], h1 a[href], h2 a[href], ",
-            "h3 a[href], h4 a[href], h5 a[href], h6 a[href]",
         ))
         .unwrap()
     });
@@ -65,39 +61,49 @@ pub(super) fn html(root: ElementRef<'_>, listing: Url, deadline: Instant) -> Opt
         .and_then(|element| element.attr("href"))
         .and_then(|href| listing.join(href).ok());
     let base = declared_base.as_ref().unwrap_or(&listing);
-    // An essay's primary heading can be inside wrappers or link to its own
-    // permalink. Its related cards don't make the page a publication listing.
-    if root.select(&ARTICLE_HEADING).any(|heading| {
-        let target = heading
-            .select(&LINKS)
-            .next()
-            .and_then(|link| link.attr("href"));
-        target.is_none_or(|href| base.join(href).is_ok_and(|url| same_page(&url, &listing)))
-    }) {
-        return None;
-    }
+    let mut saw_article = false;
     let mut history = History::new(&listing);
     for post in root.select(&POSTS) {
         if Instant::now() >= deadline {
             return None;
         }
-        // A dated footnote, nested recommendation, or navigation item is not a post.
-        if post.ancestors().any(|node| {
-            node.value().is_fragment()
-                || ElementRef::wrap(node).is_some_and(|ancestor| {
-                    matches!(
-                        ancestor.value().name(),
-                        "article" | "li" | "aside" | "nav" | "footer"
-                    ) || ancestor.attr("hidden").is_some()
-                })
-        }) || post.attr("hidden").is_some()
-        {
+        if post_boundary(post, false) || has_enclosing_boundary(post, None) {
             continue;
         }
+
+        let article = post.value().name() == "article";
+        let mut heading_target = None;
+        if article {
+            if let Some(heading) = post
+                .select(&HEADINGS)
+                .find(|heading| heading.value().name() == "h1" && belongs_to_post(post, *heading))
+            {
+                heading_target = heading_link(post, heading)
+                    .or_else(|| post_bookmark(post))
+                    .and_then(|href| base.join(href).ok())
+                    .filter(|target| same_origin(target, &listing));
+                // A primary article needs a distinct card permalink to be
+                // treated as part of a listing rather than as the essay itself.
+                if heading_target
+                    .as_ref()
+                    .map_or(!saw_article, |target| same_page(target, &listing))
+                {
+                    return None;
+                }
+            }
+            saw_article = true;
+        }
+        if history.is_full() {
+            continue;
+        }
+
         let mut times = post.select(&TIMES).filter(|time| {
-            time.attr("itemprop")
-                .is_none_or(|value| has_token(Some(value), "datePublished"))
+            belongs_to_post(post, *time)
                 && !has_token(time.attr("class"), "updated")
+                && match time.attr("itemprop") {
+                    Some(value) => has_token(Some(value), "datePublished"),
+                    None => article || has_token(time.attr("class"), "published"),
+                }
         });
         let Some(time) = times.next() else { continue };
         if times.next().is_some() {
@@ -106,32 +112,101 @@ pub(super) fn html(root: ElementRef<'_>, listing: Url, deadline: Instant) -> Opt
         let Some(date) = time.attr("datetime").and_then(|value| date(value, false)) else {
             continue;
         };
-        // Post headings and explicit bookmarks are less ambiguous than a first body link.
-        let Some(href) = post
-            .select(&POST_LINK)
-            .next()
-            .or_else(|| post.select(&LINKS).next())
-            .and_then(|link| link.attr("href"))
-        else {
-            continue;
-        };
-        if history.add(base, href, date) {
-            break;
+        let link =
+            heading_target.or_else(|| post_permalink(post).and_then(|href| base.join(href).ok()));
+        if let Some(link) = link {
+            history.add(link, date);
         }
     }
     if let Some(revisit) = history.revisit() {
         return Some(Evidence::History(revisit));
     }
-    let feed = root.select(&FEEDS).find_map(|link| {
+    let mut feeds = Vec::new();
+    for link in root.select(&FEEDS) {
         if !has_token(link.attr("rel"), "alternate")
-            || !feed_media_type(link.attr("type")?.trim().as_bytes())
+            || !link
+                .attr("type")
+                .is_some_and(|mime| feed_media_type(mime.trim().as_bytes()))
         {
-            return None;
+            continue;
         }
-        let feed = base.join(link.attr("href")?.trim()).ok()?;
-        (!same_page(&feed, &listing)).then_some(feed)
-    })?;
-    Some(Evidence::Advertised { feed, listing })
+        let Some(mut feed) = link
+            .attr("href")
+            .and_then(|href| base.join(href.trim()).ok())
+        else {
+            continue;
+        };
+        feed.set_fragment(None);
+        if !same_page(&feed, &listing) && !feeds.contains(&feed) {
+            feeds.push(feed);
+            if feeds.len() == MAX_ADVERTISED_FEEDS {
+                break;
+            }
+        }
+    }
+    (!feeds.is_empty()).then_some(Evidence::Advertised { feeds, listing })
+}
+
+static HEADINGS: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("h1, h2, h3, h4, h5, h6").unwrap());
+static LINKS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("a[href]").unwrap());
+static POSTS: LazyLock<Selector> = LazyLock::new(|| Selector::parse("article, li").unwrap());
+static TIMES: LazyLock<Selector> = LazyLock::new(|| Selector::parse("time[datetime]").unwrap());
+
+fn post_boundary(element: ElementRef<'_>, nested: bool) -> bool {
+    let name = element.value().name();
+    element.attr("hidden").is_some()
+        || element.attr("popover").is_some()
+        || matches!(name, "aside" | "nav" | "footer" | "template")
+        || (nested && matches!(name, "article" | "li"))
+}
+
+fn has_enclosing_boundary(element: ElementRef<'_>, post: Option<ElementRef<'_>>) -> bool {
+    element
+        .ancestors()
+        .take_while(|node| post.is_none_or(|post| node.id() != post.id()))
+        .any(|node| {
+            node.value().is_fragment()
+                || ElementRef::wrap(node).is_some_and(|element| post_boundary(element, true))
+        })
+}
+
+fn belongs_to_post(post: ElementRef<'_>, element: ElementRef<'_>) -> bool {
+    !post_boundary(element, false) && !has_enclosing_boundary(element, Some(post))
+}
+
+fn heading_link<'a>(post: ElementRef<'a>, heading: ElementRef<'a>) -> Option<&'a str> {
+    heading
+        .select(&LINKS)
+        .find(|link| belongs_to_post(post, *link))
+        .or_else(|| {
+            heading
+                .ancestors()
+                .take_while(|node| node.id() != post.id())
+                .filter_map(ElementRef::wrap)
+                .find(|element| element.value().name() == "a" && element.attr("href").is_some())
+        })
+        .and_then(|link| link.attr("href"))
+}
+
+fn post_bookmark(post: ElementRef<'_>) -> Option<&str> {
+    post.select(&LINKS)
+        .find(|link| belongs_to_post(post, *link) && has_token(link.attr("rel"), "bookmark"))
+        .and_then(|link| link.attr("href"))
+}
+
+fn post_permalink(post: ElementRef<'_>) -> Option<&str> {
+    post_bookmark(post)
+        .or_else(|| {
+            post.select(&HEADINGS)
+                .filter(|heading| belongs_to_post(post, *heading))
+                .find_map(|heading| heading_link(post, heading))
+        })
+        .or_else(|| {
+            post.select(&LINKS)
+                .find(|link| belongs_to_post(post, *link))
+                .and_then(|link| link.attr("href"))
+        })
 }
 
 fn has_token(value: Option<&str>, token: &str) -> bool {
@@ -149,12 +224,18 @@ pub(super) struct Feed {
 
 pub(super) enum FeedSource {
     Pasted { revisit: bool },
-    Advertised(Url),
+    Advertised(Arc<Url>),
 }
 
 pub(super) fn feed(bytes: &[u8], url: &Url, source: FeedSource) -> Option<Feed> {
+    let xml = match Encoding::for_bom(bytes) {
+        Some((encoding, bom)) => {
+            encoding.decode_without_bom_handling_and_without_replacement(&bytes[bom..])?
+        }
+        None => Cow::Borrowed(std::str::from_utf8(bytes).ok()?),
+    };
     let document = Document::parse_with_options(
-        std::str::from_utf8(bytes).ok()?,
+        &xml,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: MAX_FEED_NODES,
@@ -188,40 +269,48 @@ pub(super) fn feed(bytes: &[u8], url: &Url, source: FeedSource) -> Option<Feed> 
         FeedSource::Pasted { revisit: true } => None,
         FeedSource::Advertised(listing) => Some(listing),
     };
-    let link = |node| {
-        if atom {
-            atom_link(node)
-        } else {
-            text_child(node, "link")
-        }
+    let feed_base = if atom {
+        xml_base(url, channel)
+    } else {
+        Some(Cow::Borrowed(url))
     };
-    let home = link(channel)
-        .and_then(|href| url.join(href).ok())
-        .filter(|home| {
-            listing
-                .as_ref()
-                .is_none_or(|listing| same_page(home, listing))
-        });
-    let revisit = home.and_then(|home| {
+    let revisit = feed_base.and_then(|base| {
+        let declared_home = if atom {
+            atom_link(&base, channel)
+        } else {
+            text_child(channel, "link").and_then(|href| base.join(href).ok())
+        };
+        let home = match (listing.as_deref(), declared_home) {
+            (Some(listing), Some(home)) if same_page(listing, &home) => Cow::Borrowed(listing),
+            (None, Some(home)) => Cow::Owned(home),
+            (None, None) if atom => Cow::Borrowed(url),
+            _ => return None,
+        };
         let mut history = History::new(&home);
         for entry in children(channel, entry_name) {
-            let Some((href, published)) = link(entry).zip(text_child(entry, date_name)) else {
-                continue;
-            };
             // Comment feeds can point at the blog itself while their items
             // are replies attached to an existing publication.
-            if href.contains('#')
-                || (atom
-                    && entry
-                        .children()
-                        .any(|node| node.has_tag_name((ATOM_THREAD, "in-reply-to"))))
+            if atom
+                && entry
+                    .children()
+                    .any(|node| node.has_tag_name((ATOM_THREAD, "in-reply-to")))
             {
                 continue;
             }
-            if let Some(date) = date(published, !atom)
-                && history.add(url, href, date)
-            {
-                break;
+            let Some(date) = text_child(entry, date_name).and_then(|value| date(value, !atom))
+            else {
+                continue;
+            };
+            let link = if atom {
+                xml_base(&base, entry).and_then(|base| atom_link(&base, entry))
+            } else {
+                text_child(entry, "link").and_then(|href| base.join(href).ok())
+            };
+            if let Some(link) = link.filter(|link| link.fragment().is_none()) {
+                history.add(link, date);
+                if history.is_full() {
+                    break;
+                }
             }
         }
         history.revisit()
@@ -252,12 +341,21 @@ fn text_child<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     child.text().map(str::trim)
 }
 
-fn atom_link<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+fn xml_base<'a>(base: &'a Url, node: Node<'_, '_>) -> Option<Cow<'a, Url>> {
+    match node.attribute((XML, "base")) {
+        Some(value) => base.join(value).ok().map(Cow::Owned),
+        None => Some(Cow::Borrowed(base)),
+    }
+}
+
+fn atom_link(base: &Url, node: Node<'_, '_>) -> Option<Url> {
     children(node, "link").find_map(|link| {
-        matches!(link.attribute("rel"), None | Some("alternate"))
-            .then(|| link.attribute("href"))
-            .flatten()
-            .map(str::trim)
+        if !matches!(link.attribute("rel"), None | Some("alternate")) {
+            return None;
+        }
+        xml_base(base, link)?
+            .join(link.attribute("href")?.trim())
+            .ok()
     })
 }
 
@@ -283,7 +381,27 @@ fn same_page(left: &Url, right: &Url) -> bool {
         && (left_path == right_path
             || left_path.strip_suffix('/') == Some(right_path)
             || right_path.strip_suffix('/') == Some(left_path))
-        && left.query() == right.query()
+        && (left.query() == right.query() || content_query(left).eq(content_query(right)))
+}
+
+fn content_query(url: &Url) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    url.query_pairs().filter(|(key, _)| {
+        !matches!(
+            key.as_ref(),
+            "utm_source"
+                | "utm_medium"
+                | "utm_campaign"
+                | "utm_term"
+                | "utm_content"
+                | "utm_id"
+                | "utm_source_platform"
+                | "utm_creative_format"
+                | "utm_marketing_tactic"
+                | "gclid"
+                | "fbclid"
+                | "msclkid"
+        )
+    })
 }
 
 struct History<'a> {
@@ -303,18 +421,17 @@ impl<'a> History<'a> {
         }
     }
 
-    fn add(&mut self, base: &Url, href: &str, date: i64) -> bool {
-        if date <= self.now
-            && let Ok(mut link) = base.join(href)
-            && same_origin(&link, self.listing)
-            && !same_page(&link, self.listing)
-        {
+    fn is_full(&self) -> bool {
+        self.dates.len() == MAX_POSTS
+    }
+
+    fn add(&mut self, mut link: Url, date: i64) {
+        if date <= self.now && same_origin(&link, self.listing) && !same_page(&link, self.listing) {
             link.set_fragment(None);
             if self.links.insert(link) {
                 self.dates.push(date);
             }
         }
-        self.dates.len() == MAX_POSTS
     }
 
     fn revisit(mut self) -> Option<Revisit> {
