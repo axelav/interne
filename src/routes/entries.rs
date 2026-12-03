@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use crate::AppState;
 use crate::auth::AuthUser;
 use crate::error::{AppError, PageReadError};
+use crate::models::entry::MAX_TITLE_BYTES;
 use crate::models::{Collection, Entry, Interval, User, Visit};
 
 #[derive(Template)]
@@ -142,7 +143,7 @@ fn validate_entry_form(form: &EntryForm) -> HashMap<String, String> {
         errors.insert("title".to_string(), "Title is required".to_string());
     }
 
-    if form.title.len() > 500 {
+    if form.title.len() > MAX_TITLE_BYTES {
         errors.insert(
             "title".to_string(),
             "Title must be under 500 characters".to_string(),

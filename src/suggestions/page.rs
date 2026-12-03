@@ -13,10 +13,11 @@ use std::{
 
 use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use reqwest::{
-    Client,
+    Client, Response,
     dns::{Addrs, Name, Resolve, Resolving},
     header::{
-        ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION, TRANSFER_ENCODING,
+        ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, LOCATION,
+        TRANSFER_ENCODING,
     },
     redirect::Policy,
 };
@@ -25,13 +26,16 @@ use tokio::sync::Semaphore;
 use url::{Host, Url};
 
 use crate::error::PageReadError;
+use crate::models::entry::MAX_TITLE_BYTES;
 
-use super::{CONNECT_TIMEOUT, limited_body};
+use super::{CONNECT_TIMEOUT, cadence, limited_body};
 
 const MAX_REDIRECTS: usize = 4;
 const MAX_PAGE_BODY: usize = 512 * 1024;
+const FEED_ACCEPT: &str = "application/rss+xml, application/atom+xml, application/xml, text/xml";
+const PAGE_OR_FEED_ACCEPT: &str =
+    "text/html, application/rss+xml;q=0.9, application/atom+xml;q=0.9";
 const HTML_CHARSET_SNIFF_BYTES: usize = 1024;
-const MAX_TITLE: usize = 500;
 const MAX_EXCERPT: usize = 6000;
 const EXCERPT_CUTOFF: &str = "…";
 
@@ -41,6 +45,7 @@ pub(super) enum Page {
     Read {
         title: Option<String>,
         excerpt: String,
+        cadence: Option<cadence::Evidence>,
     },
     Metadata {
         title: Option<String>,
@@ -127,18 +132,14 @@ fn request_error(error: reqwest::Error) -> PageReadError {
     PageReadError::Connection
 }
 
-pub(super) async fn fetch(
-    client: &Client,
-    mut url: Url,
-    deadline: Instant,
-) -> Result<Page, PageReadError> {
+async fn retrieve(client: &Client, mut url: Url, accept: &str) -> Result<Response, PageReadError> {
     for hop in 0..=MAX_REDIRECTS {
         // IP literals bypass the connector's DNS resolver.
         validate_destination(&url)?;
         url.set_fragment(None);
         let response = client
             .get(url)
-            .header(ACCEPT, "text/html")
+            .header(ACCEPT, accept)
             .header(ACCEPT_ENCODING, "identity")
             .send()
             .await
@@ -179,26 +180,108 @@ pub(super) async fn fetch(
         {
             return Err(PageReadError::UnsupportedEncoding);
         }
-        let content_type = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .ok_or(PageReadError::NotHtml)?;
-        let transport_encoding = html_transport_encoding(content_type.as_bytes())?;
-        let bytes = limited_body(response, MAX_PAGE_BODY).await?;
-        // The blocking job uses the same deadline as retrieval and owns its
-        // permit until parsing finishes or the budget stops it.
-        let permit = PAGE_PARSE_SLOTS
-            .acquire()
-            .await
-            .map_err(|_| PageReadError::ParserUnavailable)?;
-        return tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            parse(&bytes, transport_encoding, deadline)
-        })
-        .await
-        .map_err(|_| PageReadError::ParserUnavailable)?;
+        return Ok(response);
     }
     Err(PageReadError::Redirect)
+}
+
+pub(super) async fn fetch(
+    client: &Client,
+    url: Url,
+    deadline: Instant,
+    revisit: bool,
+) -> Result<Page, PageReadError> {
+    let response = retrieve(client, url, PAGE_OR_FEED_ACCEPT).await?;
+    let content_type = content_type(&response).ok_or(PageReadError::NotHtml)?;
+    if cadence::feed_media_type(media_type(content_type)) {
+        let feed = parse_feed(response, cadence::FeedSource::Pasted { revisit }, deadline).await?;
+        return Ok(Page::Read {
+            title: feed.title,
+            excerpt: String::new(),
+            cadence: feed.revisit.map(cadence::Evidence::History),
+        });
+    }
+    let transport_encoding = html_transport_encoding(content_type)?;
+    let listing = revisit.then(|| response.url().clone());
+    let bytes = limited_body(response, MAX_PAGE_BODY).await?;
+    parse_document(move || parse(&bytes, transport_encoding, listing, deadline)).await
+}
+
+pub(super) async fn feed_revisit(
+    client: &Client,
+    url: Url,
+    listing: Url,
+    page_deadline: Instant,
+) -> Option<cadence::Revisit> {
+    // An optional feed shares the page budget, and never costs usable page details.
+    let deadline = page_deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    let result = tokio::time::timeout_at(deadline.into(), async {
+        let response = retrieve(client, url, FEED_ACCEPT).await?;
+        let mime = media_type(content_type(&response).ok_or(PageReadError::NotFeed)?);
+        if !cadence::feed_media_type(mime)
+            && !mime.eq_ignore_ascii_case(b"application/xml")
+            && !mime.eq_ignore_ascii_case(b"text/xml")
+        {
+            return Err(PageReadError::NotFeed);
+        }
+        parse_feed(response, cadence::FeedSource::Advertised(listing), deadline).await
+    })
+    .await
+    .unwrap_or(Err(PageReadError::Timeout));
+    match result {
+        Ok(feed) => feed.revisit,
+        Err(reason) => {
+            tracing::warn!(?reason, "Suggestion feed read failed");
+            None
+        }
+    }
+}
+
+fn content_type(response: &Response) -> Option<&[u8]> {
+    response
+        .headers()
+        .get(CONTENT_TYPE)
+        .map(HeaderValue::as_bytes)
+}
+
+fn media_type(value: &[u8]) -> &[u8] {
+    value
+        .split(|&byte| byte == b';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+}
+
+async fn parse_feed(
+    response: Response,
+    source: cadence::FeedSource,
+    deadline: Instant,
+) -> Result<cadence::Feed, PageReadError> {
+    let url = response.url().clone();
+    let bytes = limited_body(response, MAX_PAGE_BODY).await?;
+    parse_document(move || {
+        if Instant::now() >= deadline {
+            return Err(PageReadError::Timeout);
+        }
+        cadence::feed(&bytes, &url, source).ok_or(PageReadError::NotFeed)
+    })
+    .await
+}
+
+async fn parse_document<T: Send + 'static>(
+    parse: impl FnOnce() -> Result<T, PageReadError> + Send + 'static,
+) -> Result<T, PageReadError> {
+    // Keep the shared slot until the blocking parser stops, even if the caller times out.
+    let permit = PAGE_PARSE_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| PageReadError::ParserUnavailable)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        parse()
+    })
+    .await
+    .map_err(|_| PageReadError::ParserUnavailable)?
 }
 
 fn html_transport_encoding(value: &[u8]) -> Result<Option<&'static Encoding>, PageReadError> {
@@ -259,6 +342,7 @@ fn http_charset_label(value: &[u8]) -> Option<&'static Encoding> {
 fn parse(
     bytes: &[u8],
     transport_encoding: Option<&'static Encoding>,
+    listing: Option<Url>,
     deadline: Instant,
 ) -> Result<Page, PageReadError> {
     let budget = document::Budget::new(deadline);
@@ -309,7 +393,7 @@ fn parse(
         },
     };
     match budget.parse(&html) {
-        Ok(document) => Ok(extract(&document)),
+        Ok(document) => Ok(extract(&document, listing, deadline)),
         Err(PageReadError::MarkupLimit) => {
             metadata::recover(&html, deadline)?.ok_or(PageReadError::MarkupLimit)
         }
@@ -409,7 +493,7 @@ fn pragma_encoding(mut content: &[u8]) -> Option<&'static Encoding> {
     None
 }
 
-fn extract(document: &Html) -> Page {
+fn extract(document: &Html, listing: Option<Url>, deadline: Instant) -> Page {
     static TITLE: LazyLock<Selector> = LazyLock::new(|| Selector::parse("title").unwrap());
     static BODY: LazyLock<Selector> = LazyLock::new(|| Selector::parse("body").unwrap());
 
@@ -421,7 +505,7 @@ fn extract(document: &Html) -> Page {
                 && !element.ancestors().any(|node| node.value().is_fragment())
         })
         .and_then(|element| {
-            let mut title = Text::new(MAX_TITLE);
+            let mut title = Text::new(MAX_TITLE_BYTES);
             (element.text().all(|text| title.append(text)) && !title.value.is_empty())
                 .then_some(title.value)
         });
@@ -636,6 +720,7 @@ fn extract(document: &Html) -> Page {
     Page::Read {
         title,
         excerpt: excerpt.value,
+        cadence: listing.and_then(|url| cadence::html(root, url, deadline)),
     }
 }
 

@@ -1,3 +1,4 @@
+mod cadence;
 mod page;
 #[cfg(test)]
 mod tests;
@@ -108,6 +109,8 @@ pub(crate) struct RequestedFields {
     title: bool,
     description: bool,
     tags: bool,
+    #[serde(default)]
+    revisit: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -115,6 +118,7 @@ pub(crate) struct Details {
     title: Option<String>,
     description: Option<String>,
     tags: Vec<String>,
+    revisit: Option<cadence::Revisit>,
     warning: Option<&'static str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unavailable: Vec<&'static str>,
@@ -155,16 +159,22 @@ impl LinkSuggestions {
         db: &SqlitePool,
         user_id: &str,
     ) -> Result<Details, PageReadError> {
-        if !fields.title && !fields.description && !fields.tags {
+        if !fields.title && !fields.description && !fields.tags && !fields.revisit {
             return Ok(Details::default());
         }
         let deadline = Instant::now() + PAGE_TIMEOUT;
-        let page =
-            tokio::time::timeout_at(deadline.into(), page::fetch(&self.0.pages, url, deadline))
-                .await
-                .map_err(|_| PageReadError::Timeout)??;
-        let (title, excerpt) = match page {
-            page::Page::Read { title, excerpt } => (title, excerpt),
+        let page = tokio::time::timeout_at(
+            deadline.into(),
+            page::fetch(&self.0.pages, url, deadline, fields.revisit),
+        )
+        .await
+        .map_err(|_| PageReadError::Timeout)??;
+        let (title, excerpt, cadence) = match page {
+            page::Page::Read {
+                title,
+                excerpt,
+                cadence,
+            } => (title, excerpt, cadence),
             page::Page::Metadata { title, description } => {
                 tracing::info!(
                     reason = "markup_limit",
@@ -180,6 +190,13 @@ impl LinkSuggestions {
         };
         let mut details = Details {
             title: title.filter(|_| fields.title),
+            revisit: match cadence {
+                Some(cadence::Evidence::History(revisit)) => Some(revisit),
+                Some(cadence::Evidence::Advertised { feed, listing }) => {
+                    page::feed_revisit(&self.0.pages, feed, listing, deadline).await
+                }
+                None => None,
+            },
             ..Details::default()
         };
         if excerpt.is_empty() || (!fields.description && !fields.tags) {
