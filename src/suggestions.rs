@@ -192,8 +192,8 @@ impl LinkSuggestions {
             title: title.filter(|_| fields.title),
             revisit: match cadence {
                 Some(cadence::Evidence::History(revisit)) => Some(revisit),
-                Some(cadence::Evidence::Advertised { feed, listing }) => {
-                    page::feed_revisit(&self.0.pages, feed, listing, deadline).await
+                Some(cadence::Evidence::Advertised { feeds, listing }) => {
+                    page::feed_revisit(&self.0.pages, feeds, listing, deadline).await
                 }
                 None => None,
             },
