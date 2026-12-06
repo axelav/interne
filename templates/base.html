@@ -4,6 +4,10 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Interne{% endblock %}</title>
+    <link rel="icon" href="/static/favicon.ico?v={{ static_hash }}">
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v={{ static_hash }}">
+    <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png?v={{ static_hash }}">
+    <link rel="manifest" href="/static/site.webmanifest?v={{ static_hash }}">
     <link rel="stylesheet" href="/static/style.css?v={{ static_hash }}">
     <script src="/static/htmx.min.js?v={{ static_hash }}" defer></script>
 </head>
