@@ -8,7 +8,7 @@ This file provides guidance to Codex (Codex.ai/code) when working with code in t
 cargo build                              # compile
 cargo run                                # start server on :3000
 cargo test                               # run test suite
-cargo run -- create-user "Name"          # create user, prints invite code
+cargo run -- invite-user "Name"          # create user and print invitation URL
 cargo run -- import data.json <user-id>  # import legacy JSON entries
 ```
 
@@ -43,7 +43,7 @@ Single SQLite file at `data/interne.db`. Migrations in `migrations/` run automat
 
 ### Auth
 
-Invite-code based. No passwords. Session stored in SQLite via tower-sessions. `AuthUser` extractor reads `user_id` from session and does a per-request `SELECT` to load the user. Session has 30-day inactivity expiry. Cookie flags: `HttpOnly`, `SameSite::Lax`, `Secure` controlled by `SECURE_COOKIES` env var (default `true`, set `false` for local HTTP dev).
+Users sign in with GitHub OAuth. Invitation and recovery URLs are single-use; there are no passwords. Sessions are stored in SQLite via tower-sessions. `AuthUser` loads the user by ID and auth version on each request. Sessions expire after 30 days of inactivity. Cookies are `HttpOnly` and `SameSite=Lax`; `SECURE_COOKIES` defaults to `true` (set `false` for local HTTP).
 
 ### Testing
 

@@ -6,7 +6,6 @@ pub struct User {
     pub id: String,
     pub name: String,
     pub email: Option<String>,
-    pub invite_code: Option<String>,
     pub github_user_id: Option<String>,
     pub github_login: Option<String>,
     pub auth_version: i64,

@@ -107,16 +107,13 @@ pub async fn issue_invitation(
     let now_text = database_timestamp(now);
     let mut transaction = pool.begin().await?;
 
-    sqlx::query(
-        "INSERT INTO users (id, name, email, invite_code, github_user_id, github_login, created_at, updated_at) \
-         VALUES (?, ?, NULL, NULL, NULL, NULL, ?, ?)",
-    )
-    .bind(&user_id)
-    .bind(name)
-    .bind(&now_text)
-    .bind(&now_text)
-    .execute(&mut *transaction)
-    .await?;
+    sqlx::query("INSERT INTO users (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .bind(&user_id)
+        .bind(name)
+        .bind(&now_text)
+        .bind(&now_text)
+        .execute(&mut *transaction)
+        .await?;
 
     let issued = issue_token(&mut transaction, &user_id, ConnectionPurpose::Invite, now).await?;
     transaction.commit().await?;
@@ -131,7 +128,7 @@ pub async fn reset_auth(
     let now_text = database_timestamp(now);
     let mut transaction = pool.begin().await?;
     let result = sqlx::query(
-        "UPDATE users SET github_user_id = NULL, github_login = NULL, invite_code = NULL, \
+        "UPDATE users SET github_user_id = NULL, github_login = NULL, \
          auth_version = auth_version + 1, updated_at = ? WHERE id = ?",
     )
     .bind(&now_text)
@@ -243,7 +240,7 @@ pub async fn consume_and_link(
 
     let user_update = sqlx::query(
         "UPDATE users \
-         SET github_user_id = ?, github_login = ?, invite_code = NULL, \
+         SET github_user_id = ?, github_login = ?, \
              auth_version = auth_version + 1, updated_at = ? \
          WHERE id = ? AND github_user_id IS NULL",
     )
@@ -345,6 +342,6 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
         .is_some_and(|error| error.is_unique_violation())
 }
 
-pub(crate) fn database_timestamp(timestamp: DateTime<Utc>) -> String {
+fn database_timestamp(timestamp: DateTime<Utc>) -> String {
     timestamp.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
