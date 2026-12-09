@@ -154,6 +154,20 @@ client ID, client secret, and public base URL; secure cookies default to `true`.
 The multi-stage image stores SQLite in the mounted `./data/` directory. Configure
 the reverse proxy for port 3000. Never set `SECURE_COOKIES=false` in production.
 
+Configure every proxy, CDN, and log destination to log request paths without
+query strings. The first request to `/recover?token=…` does not consume the
+token, so a full URL in a log is a usable credential. Before issuing real links,
+send a non-secret canary through the deployed stack:
+
+```bash
+canary="INTERNE_QUERY_CANARY_$(openssl rand -hex 12)"
+curl -sS -o /dev/null "https://interne.honkytonk.in/recover?token=${canary}"
+```
+
+Check the application, proxy, CDN, and shipped logs for that request. Any request
+log entry should show `/recover` without the query string; the canary must not
+appear anywhere. Fix any leak and recheck with a new canary before issuing links.
+
 Outbound GitHub HTTPS uses reqwest's embedded WebPKI roots, not the operating
 system CA store. The eMudhra incident fixes are locked at `rustls-webpki 0.103.16`
 and `webpki-roots 1.0.10`; rebuild and redeploy after updating these dependencies.

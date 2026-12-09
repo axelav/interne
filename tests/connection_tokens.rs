@@ -2,6 +2,7 @@ mod common;
 
 use axum::http::{Response, StatusCode};
 use chrono::{Duration, SecondsFormat, TimeZone, Utc};
+use interne::config::SignupMode;
 use interne::connection_tokens::{
     ConnectionPurpose, ConnectionTokenError, connection_url, consume_and_link, issue_invitation,
     reset_auth, validate_token,
@@ -11,6 +12,8 @@ use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
+use tower_sessions::{SessionStore, session::Id};
+use tower_sessions_sqlx_store::SqliteStore;
 use url::Url;
 
 use common::{TestApp, assert_redirect, body_string, capture_error_logs, cookie_from_response};
@@ -463,6 +466,63 @@ async fn token_query_is_removed_before_redirecting_to_github() {
     assert_eq!(clean_response.headers()["referrer-policy"], "no-referrer");
     assert_eq!(authorization_url.path(), "/authorize");
     assert!(!authorization_url.as_str().contains(&issued.plaintext_token));
+}
+
+#[tokio::test]
+async fn interrupted_connection_callback_directs_users_to_the_original_link() {
+    for purpose in [ConnectionPurpose::Invite, ConnectionPurpose::Recovery] {
+        let app = TestApp::with_signup_mode(SignupMode::Public).await;
+        let original = match purpose {
+            ConnectionPurpose::Invite => issue_invitation(&app.db, "Invited", Utc::now()).await,
+            ConnectionPurpose::Recovery => {
+                let (user_id, _) = app.create_user("Recovering").await;
+                reset_auth(&app.db, &user_id, Utc::now()).await
+            }
+        }
+        .unwrap();
+        let (cookie, authorization_url, _) =
+            begin_connection_oauth(&app, &original.plaintext_token).await;
+        let state = query_parameter(&authorization_url, "state");
+        let (_, id) = cookie.split_once('=').unwrap();
+        let store = SqliteStore::new(app.db.clone());
+        let mut session = store
+            .load(&Id::from_str(id).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        // Recreate the session key written by the previous release.
+        let attempt = session.data.remove("github_oauth_attempt").unwrap();
+        session.data.insert("oauth_attempt".into(), attempt);
+        store.save(&session).await.unwrap();
+
+        let callback = app
+            .get(&callback_uri("interrupted-code", &state), Some(&cookie))
+            .await;
+        assert_eq!(callback.status(), StatusCode::OK);
+        let body = body_string(callback).await;
+        assert!(body.contains("invitation or recovery link, reopen the original link"));
+        assert!(!body.contains(&original.plaintext_token));
+
+        let retry = prepare_token_confirmation(
+            &app,
+            &original.plaintext_token,
+            "retry-code",
+            "930",
+            "retry-user",
+        )
+        .await;
+        let authenticated_cookie = confirm_token_connection(&app, &retry).await;
+        assert_eq!(
+            app.get("/", Some(&authenticated_cookie)).await.status(),
+            StatusCode::OK
+        );
+        let connected_id: String =
+            sqlx::query_scalar("SELECT id FROM users WHERE github_user_id = '930'")
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(connected_id, original.user_id);
+    }
 }
 
 #[tokio::test]
@@ -1092,18 +1152,22 @@ impl FileDatabase {
     }
 
     async fn pool(&self, max_connections: u32) -> sqlx::SqlitePool {
+        let pool = self.connect(max_connections).await;
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        pool
+    }
+
+    async fn connect(&self, max_connections: u32) -> sqlx::SqlitePool {
         let options = sqlx::sqlite::SqliteConnectOptions::from_str(&self.url())
             .unwrap()
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .busy_timeout(StdDuration::from_secs(5));
-        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(max_connections)
             .connect_with(options)
             .await
-            .unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        pool
+            .unwrap()
     }
 }
 
@@ -1152,26 +1216,58 @@ async fn invitation_and_reset_commands_do_not_require_github_credentials() {
     assert_eq!(stdout.matches("/recover?token=").count(), 1);
 }
 
-#[test]
-fn cli_rejects_removed_create_user_alias() {
-    let database = FileDatabase::new("cli");
-    let output = run_cli(&database, &["create-user", "Legacy Guest"]);
+#[tokio::test]
+async fn cli_help_and_invalid_commands_do_not_upgrade_the_database() {
+    let database = FileDatabase::new("cli-v3");
+    let pool = database.connect(1).await;
+    sqlx::migrate!("./migrations")
+        .run_to(3, &pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO users (id, name, invite_code, created_at, updated_at)
+         VALUES ('legacy', 'Guest', 'fixture-code', '2025-01-02T03:04:05Z', '2025-01-02T03:04:05Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown command: create-user"));
-    assert!(output.stdout.is_empty());
+    for arguments in [["help"], ["--help"], ["-h"]] {
+        let output = run_cli(&database, &arguments);
+        assert!(output.status.success(), "{arguments:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("invite-user <name>"));
+        assert!(stdout.contains("reset-auth <user-id>"));
+        assert!(stdout.contains("four hours"));
+        assert!(!stdout.contains("create-user"));
+        assert_legacy_code_remains(&pool, &arguments).await;
+    }
+
+    for (arguments, message) in [
+        (
+            &["create-user", "Legacy Guest"][..],
+            "Unknown command: create-user",
+        ),
+        (&["invite-user"][..], "Usage: interne invite-user"),
+        (&["reset-auth"][..], "Usage: interne reset-auth"),
+        (&["import"][..], "Usage: interne import"),
+        (
+            &["import", "entries.json", "legacy", "extra"][..],
+            "Usage: interne import",
+        ),
+    ] {
+        let output = run_cli(&database, arguments);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        assert!(output.stdout.is_empty());
+        assert_legacy_code_remains(&pool, arguments).await;
+    }
 }
 
-#[test]
-fn cli_help_names_connection_arguments_and_four_hour_expiry() {
-    let database = FileDatabase::new("cli");
-
-    let output = run_cli(&database, &["help"]);
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("invite-user <name>"));
-    assert!(stdout.contains("reset-auth <user-id>"));
-    assert!(!stdout.contains("create-user"));
-    assert!(stdout.contains("four hours"));
+async fn assert_legacy_code_remains(pool: &sqlx::SqlitePool, arguments: &[&str]) {
+    let code: String = sqlx::query_scalar("SELECT invite_code FROM users WHERE id = 'legacy'")
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|error| panic!("{arguments:?} must not migrate v3: {error}"));
+    assert_eq!(code, "fixture-code", "{arguments:?}");
 }

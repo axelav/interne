@@ -24,6 +24,7 @@ use crate::models::User;
 
 const GITHUB_SIGN_IN_ERROR: &str =
     "We couldn’t complete GitHub sign-in. Please return to login and try again.";
+const GITHUB_RESTART_ERROR: &str = "We couldn’t complete GitHub sign-in. If you started from an invitation or recovery link, reopen the original link to try again. Otherwise, return to login and try again.";
 const GITHUB_IDENTITY_IN_USE_ERROR: &str = "That GitHub account is already connected to another Interne account. Please return to login and try another account.";
 const CONNECTION_TOKEN_ERROR: &str =
     "This invitation or recovery link is invalid or expired. Please request a new link.";
@@ -162,7 +163,7 @@ async fn github_callback(
     RawQuery(raw_query): RawQuery,
 ) -> Result<impl IntoResponse, AppError> {
     let Some(attempt) = take_oauth_attempt(&session).await? else {
-        return render_auth_error(GITHUB_SIGN_IN_ERROR);
+        return render_auth_error(GITHUB_RESTART_ERROR);
     };
     let callback_error = match &attempt.purpose {
         OAuthPurpose::Login => GITHUB_SIGN_IN_ERROR,
