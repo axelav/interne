@@ -338,15 +338,16 @@ async fn validate_pending_connection(
     pending: &PendingConnection,
 ) -> Result<(), &'static str> {
     let now = chrono::Utc::now();
-    if pending.expires_at <= now.timestamp() {
-        return Err(CONNECTION_RESTART_ERROR);
-    }
     validate_claim(&state.db, &pending.claim, now)
         .await
         .map_err(|error| {
             log_connection_token_failure("pending connection claim revalidation failed", &error);
             CONNECTION_TOKEN_ERROR
-        })
+        })?;
+    if pending.expires_at <= now.timestamp() {
+        return Err(CONNECTION_RESTART_ERROR);
+    }
+    Ok(())
 }
 
 fn log_connection_token_failure(operation: &'static str, error: &ConnectionTokenError) {

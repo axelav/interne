@@ -361,33 +361,40 @@ async fn expired_recovery_url_is_rejected() {
 
 #[tokio::test]
 async fn token_confirmation_rechecks_expiration() {
-    let app = TestApp::new().await;
-    let (user_id, _) = app.create_user("Recovering").await;
-    let issued = reset_auth(&app.db, &user_id, Utc::now()).await.unwrap();
-    let claim = validate_token(&app.db, &issued.plaintext_token, Utc::now())
-        .await
-        .unwrap();
-    let cookie =
-        prepare_token_confirmation(&app, &issued.plaintext_token, "late-code", "905", "late").await;
-    sqlx::query("UPDATE auth_connection_tokens SET expires_at = ? WHERE id = ?")
-        .bind((Utc::now() - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Nanos, true))
-        .bind(claim.token_id)
-        .execute(&app.db)
-        .await
-        .unwrap();
-
-    let confirm = app
-        .post_form("/auth/github/confirm", "", Some(&cookie))
-        .await;
-    let body = body_string(confirm).await;
-    assert!(body.contains("invalid or expired"));
-    let linked: Option<String> =
-        sqlx::query_scalar("SELECT github_user_id FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_one(&app.db)
+    for confirmation_expired in [false, true] {
+        let app = TestApp::new().await;
+        let (user_id, _) = app.create_user("Recovering").await;
+        let issued = reset_auth(&app.db, &user_id, Utc::now()).await.unwrap();
+        let claim = validate_token(&app.db, &issued.plaintext_token, Utc::now())
             .await
             .unwrap();
-    assert_eq!(linked, None);
+        let cookie =
+            prepare_token_confirmation(&app, &issued.plaintext_token, "late-code", "905", "late")
+                .await;
+        sqlx::query("UPDATE auth_connection_tokens SET expires_at = ? WHERE id = ?")
+            .bind((Utc::now() - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Nanos, true))
+            .bind(claim.token_id)
+            .execute(&app.db)
+            .await
+            .unwrap();
+        if confirmation_expired {
+            app.expire_pending_connection(&cookie).await;
+        }
+
+        let confirm = app
+            .post_form("/auth/github/confirm", "", Some(&cookie))
+            .await;
+        let body = body_string(confirm).await;
+        assert!(body.contains("invalid or expired"));
+        assert!(!body.contains("reopen the original"));
+        let linked: Option<String> =
+            sqlx::query_scalar("SELECT github_user_id FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(linked, None);
+    }
 }
 
 #[tokio::test]
