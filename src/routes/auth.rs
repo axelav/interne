@@ -28,6 +28,7 @@ const GITHUB_RESTART_ERROR: &str = "We couldn’t complete GitHub sign-in. If yo
 const GITHUB_IDENTITY_IN_USE_ERROR: &str = "That GitHub account is already connected to another Interne account. Please return to login and try another account.";
 const CONNECTION_TOKEN_ERROR: &str =
     "This invitation or recovery link is invalid or expired. Please request a new link.";
+const CONNECTION_RESTART_ERROR: &str = "We couldn’t complete this connection. To try again, reopen the original invitation or recovery link.";
 const CLOSED_SIGNUP_ERROR: &str =
     "Access isn’t open yet. Email webmaster@honkytonk.in for an invite.";
 
@@ -165,21 +166,18 @@ async fn github_callback(
     let Some(attempt) = take_oauth_attempt(&session).await? else {
         return render_auth_error(GITHUB_RESTART_ERROR);
     };
+    let Some(query) = parse_github_callback_query(raw_query.as_deref()) else {
+        return render_auth_error(GITHUB_RESTART_ERROR);
+    };
+    if query.state.as_deref() != Some(attempt.state.as_str())
+        || attempt.expires_at <= chrono::Utc::now().timestamp()
+    {
+        return render_auth_error(GITHUB_RESTART_ERROR);
+    }
     let callback_error = match &attempt.purpose {
         OAuthPurpose::Login => GITHUB_SIGN_IN_ERROR,
         OAuthPurpose::ConnectionToken(_) => CONNECTION_TOKEN_ERROR,
     };
-    let Some(query) = parse_github_callback_query(raw_query.as_deref()) else {
-        return render_auth_error(callback_error);
-    };
-    let Some(callback_state) = query.state.as_deref() else {
-        return render_auth_error(callback_error);
-    };
-    let is_valid_attempt =
-        attempt.state == callback_state && attempt.expires_at > chrono::Utc::now().timestamp();
-    if !is_valid_attempt {
-        return render_auth_error(callback_error);
-    }
     if let OAuthPurpose::ConnectionToken(claim) = &attempt.purpose {
         match validate_claim(&state.db, claim, chrono::Utc::now()).await {
             Ok(()) => {}
@@ -283,11 +281,11 @@ async fn github_confirm_page(
     session: Session,
 ) -> Result<impl IntoResponse, AppError> {
     let Some(pending) = get_pending_connection(&session).await? else {
-        return render_auth_error(CONNECTION_TOKEN_ERROR);
+        return render_auth_error(CONNECTION_RESTART_ERROR);
     };
-    if !pending_connection_is_live(&state, &pending).await {
+    if let Err(message) = validate_pending_connection(&state, &pending).await {
         take_pending_connection(&session).await?;
-        return render_auth_error(CONNECTION_TOKEN_ERROR);
+        return render_auth_error(message);
     }
 
     let template = GitHubConfirmTemplate {
@@ -307,10 +305,10 @@ async fn github_confirm_submit(
     session: Session,
 ) -> Result<impl IntoResponse, AppError> {
     let Some(pending) = take_pending_connection(&session).await? else {
-        return render_auth_error(CONNECTION_TOKEN_ERROR);
+        return render_auth_error(CONNECTION_RESTART_ERROR);
     };
-    if !pending_connection_is_live(&state, &pending).await {
-        return render_auth_error(CONNECTION_TOKEN_ERROR);
+    if let Err(message) = validate_pending_connection(&state, &pending).await {
+        return render_auth_error(message);
     }
     let user = match consume_and_link(
         &state.db,
@@ -335,18 +333,20 @@ async fn github_confirm_submit(
     Ok(Redirect::to("/").into_response())
 }
 
-async fn pending_connection_is_live(state: &AppState, pending: &PendingConnection) -> bool {
+async fn validate_pending_connection(
+    state: &AppState,
+    pending: &PendingConnection,
+) -> Result<(), &'static str> {
     let now = chrono::Utc::now();
     if pending.expires_at <= now.timestamp() {
-        return false;
+        return Err(CONNECTION_RESTART_ERROR);
     }
-    match validate_claim(&state.db, &pending.claim, now).await {
-        Ok(()) => true,
-        Err(error) => {
+    validate_claim(&state.db, &pending.claim, now)
+        .await
+        .map_err(|error| {
             log_connection_token_failure("pending connection claim revalidation failed", &error);
-            false
-        }
-    }
+            CONNECTION_TOKEN_ERROR
+        })
 }
 
 fn log_connection_token_failure(operation: &'static str, error: &ConnectionTokenError) {

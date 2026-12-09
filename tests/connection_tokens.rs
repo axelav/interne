@@ -187,11 +187,19 @@ async fn expired_pending_confirmation_does_not_consume_the_invitation() {
     app.expire_pending_connection(&cookie).await;
 
     let page = app.get("/auth/github/confirm", Some(&cookie)).await;
-    assert!(body_string(page).await.contains("invalid or expired"));
+    assert!(
+        body_string(page)
+            .await
+            .contains("reopen the original invitation")
+    );
     let retry = app
         .post_form("/auth/github/confirm", "", Some(&cookie))
         .await;
-    assert!(body_string(retry).await.contains("invalid or expired"));
+    assert!(
+        body_string(retry)
+            .await
+            .contains("reopen the original invitation")
+    );
     begin_connection_oauth(&app, &issued.plaintext_token).await;
 }
 
@@ -469,7 +477,7 @@ async fn token_query_is_removed_before_redirecting_to_github() {
 }
 
 #[tokio::test]
-async fn interrupted_connection_callback_directs_users_to_the_original_link() {
+async fn interrupted_connection_directs_users_to_the_original_link() {
     for purpose in [ConnectionPurpose::Invite, ConnectionPurpose::Recovery] {
         let app = TestApp::with_signup_mode(SignupMode::Public).await;
         let original = match purpose {
@@ -483,25 +491,45 @@ async fn interrupted_connection_callback_directs_users_to_the_original_link() {
         let (cookie, authorization_url, _) =
             begin_connection_oauth(&app, &original.plaintext_token).await;
         let state = query_parameter(&authorization_url, "state");
-        let (_, id) = cookie.split_once('=').unwrap();
-        let store = SqliteStore::new(app.db.clone());
-        let mut session = store
-            .load(&Id::from_str(id).unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        // Recreate the session key written by the previous release.
-        let attempt = session.data.remove("github_oauth_attempt").unwrap();
-        session.data.insert("oauth_attempt".into(), attempt);
-        store.save(&session).await.unwrap();
+        let callback = callback_uri("interrupted-code", &state);
+        move_to_previous_session_key(&app, &cookie, "github_oauth_attempt", "oauth_attempt").await;
 
-        let callback = app
-            .get(&callback_uri("interrupted-code", &state), Some(&cookie))
+        for start_new_login in [false, true] {
+            if start_new_login {
+                app.begin_github_login_with_cookie(Some(&cookie)).await;
+            }
+            let response = app.get(&callback, Some(&cookie)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(body.contains("invitation or recovery link, reopen the original link"));
+            assert!(!body.contains(&original.plaintext_token));
+        }
+
+        let pending = prepare_token_confirmation(
+            &app,
+            &original.plaintext_token,
+            "interrupted-confirmation",
+            "930",
+            "retry-user",
+        )
+        .await;
+        move_to_previous_session_key(
+            &app,
+            &pending,
+            "token_pending_connection",
+            "pending_connection",
+        )
+        .await;
+        let page = app.get("/auth/github/confirm", Some(&pending)).await;
+        let submission = app
+            .post_form("/auth/github/confirm", "", Some(&pending))
             .await;
-        assert_eq!(callback.status(), StatusCode::OK);
-        let body = body_string(callback).await;
-        assert!(body.contains("invitation or recovery link, reopen the original link"));
-        assert!(!body.contains(&original.plaintext_token));
+        for response in [page, submission] {
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_string(response).await;
+            assert!(body.contains("reopen the original invitation or recovery link"));
+            assert!(!body.contains(&original.plaintext_token));
+        }
 
         let retry = prepare_token_confirmation(
             &app,
@@ -523,6 +551,19 @@ async fn interrupted_connection_callback_directs_users_to_the_original_link() {
                 .unwrap();
         assert_eq!(connected_id, original.user_id);
     }
+}
+
+async fn move_to_previous_session_key(app: &TestApp, cookie: &str, current: &str, previous: &str) {
+    let (_, id) = cookie.split_once('=').unwrap();
+    let store = SqliteStore::new(app.db.clone());
+    let mut session = store
+        .load(&Id::from_str(id).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let value = session.data.remove(current).unwrap();
+    session.data.insert(previous.into(), value);
+    store.save(&session).await.unwrap();
 }
 
 #[tokio::test]
@@ -1241,6 +1282,18 @@ async fn cli_help_and_invalid_commands_do_not_upgrade_the_database() {
         assert!(stdout.contains("four hours"));
         assert!(!stdout.contains("create-user"));
         assert_legacy_code_remains(&pool, &arguments).await;
+    }
+
+    for command in ["invite-user", "reset-auth", "import"] {
+        for flag in ["--help", "-h"] {
+            let arguments = [command, flag];
+            let output = run_cli(&database, &arguments);
+            assert!(output.status.success(), "{arguments:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.starts_with(&format!("Usage: interne {command} ")));
+            assert!(!stdout.contains("/recover?token="));
+            assert_legacy_code_remains(&pool, &arguments).await;
+        }
     }
 
     for (arguments, message) in [

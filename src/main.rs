@@ -29,10 +29,7 @@ async fn main() {
     if args.len() > 1 {
         match args[1].as_str() {
             "import" => {
-                if args.len() != 4 {
-                    eprintln!("Usage: interne import <file.json> <user_id>");
-                    std::process::exit(1);
-                }
+                check_command_args(&args[2..], 2, "import <file.json> <user_id>");
                 let pool = init_database().await;
                 if let Err(e) = interne::cli::import_data(&pool, &args[2], &args[3]).await {
                     eprintln!("Import failed: {}", e);
@@ -41,10 +38,7 @@ async fn main() {
                 return;
             }
             "invite-user" => {
-                if args.len() != 3 {
-                    eprintln!("Usage: interne invite-user <name>");
-                    std::process::exit(1);
-                }
+                check_command_args(&args[2..], 1, "invite-user <name>");
                 let public_base_url = connection_base_url_or_exit();
                 let pool = init_database().await;
                 match interne::cli::invite_user(&pool, &args[2], &public_base_url).await {
@@ -60,10 +54,7 @@ async fn main() {
                 return;
             }
             "reset-auth" => {
-                if args.len() != 3 {
-                    eprintln!("Usage: interne reset-auth <user-id>");
-                    std::process::exit(1);
-                }
+                check_command_args(&args[2..], 1, "reset-auth <user-id>");
                 let public_base_url = connection_base_url_or_exit();
                 let pool = init_database().await;
                 match interne::cli::reset_user_auth(&pool, &args[2], &public_base_url).await {
@@ -141,6 +132,20 @@ async fn main() {
 
     tracing::info!("listening on {}", addr);
     axum::serve(listener, app).await.unwrap();
+}
+
+fn check_command_args(args: &[String], count: usize, usage: &str) {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("Usage: interne {usage}");
+        std::process::exit(0);
+    }
+    if args.len() != count {
+        eprintln!("Usage: interne {usage}");
+        std::process::exit(1);
+    }
 }
 
 async fn init_database() -> sqlx::SqlitePool {
