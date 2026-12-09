@@ -166,6 +166,66 @@ async fn invitation_url_connects_the_precreated_user() {
             .await
             .unwrap();
     assert_eq!(linked_user_id, issued.user_id);
+
+    let replay = app
+        .get(&format!("/recover?token={}", issued.plaintext_token), None)
+        .await;
+    assert!(body_string(replay).await.contains("invalid or expired"));
+}
+
+#[tokio::test]
+async fn expired_pending_confirmation_does_not_consume_the_invitation() {
+    let app = TestApp::new().await;
+    let issued = issue_invitation(&app.db, "Invited", Utc::now())
+        .await
+        .unwrap();
+    let cookie =
+        prepare_token_confirmation(&app, &issued.plaintext_token, "late", "925", "late").await;
+    app.expire_pending_connection(&cookie).await;
+
+    let page = app.get("/auth/github/confirm", Some(&cookie)).await;
+    assert!(body_string(page).await.contains("invalid or expired"));
+    let retry = app
+        .post_form("/auth/github/confirm", "", Some(&cookie))
+        .await;
+    assert!(body_string(retry).await.contains("invalid or expired"));
+    begin_connection_oauth(&app, &issued.plaintext_token).await;
+}
+
+#[tokio::test]
+async fn token_confirmation_escapes_login_and_ignores_submitted_identity_fields() {
+    let app = TestApp::new().await;
+    let issued = issue_invitation(&app.db, "Invited", Utc::now())
+        .await
+        .unwrap();
+    let provider_login = "<script>alert(1)</script>";
+    let cookie = prepare_token_confirmation(
+        &app,
+        &issued.plaintext_token,
+        "escape",
+        "926",
+        provider_login,
+    )
+    .await;
+
+    let body = body_string(app.get("/auth/github/confirm", Some(&cookie)).await).await;
+    assert!(body.contains("&#60;script&#62;alert(1)&#60;/script&#62;"));
+    assert!(!body.contains(provider_login));
+    let response = app
+        .post_form(
+            "/auth/github/confirm",
+            "github_user_id=other&github_login=other",
+            Some(&cookie),
+        )
+        .await;
+    assert_redirect(&response, "/");
+    let binding: (String, String) =
+        sqlx::query_as("SELECT github_user_id, github_login FROM users WHERE id = ?")
+            .bind(issued.user_id)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+    assert_eq!(binding, ("926".into(), provider_login.into()));
 }
 
 #[tokio::test]
@@ -821,17 +881,12 @@ async fn malformed_token_is_rejected_like_an_expired_token() {
 async fn reset_auth_disconnects_github_and_increments_auth_version() {
     let app = TestApp::new().await;
     let user_id = app.create_github_user("Guest", "12345", "octoguest").await;
-    sqlx::query("UPDATE users SET invite_code = 'legacy-code' WHERE id = ?")
-        .bind(&user_id)
-        .execute(&app.db)
-        .await
-        .unwrap();
     let now = Utc::now();
 
     let issued = reset_auth(&app.db, &user_id, now).await.unwrap();
 
-    let user: (Option<String>, Option<String>, Option<String>, i64, String) = sqlx::query_as(
-        "SELECT github_user_id, github_login, invite_code, auth_version, updated_at FROM users WHERE id = ?",
+    let user: (Option<String>, Option<String>, i64, String) = sqlx::query_as(
+        "SELECT github_user_id, github_login, auth_version, updated_at FROM users WHERE id = ?",
     )
     .bind(&user_id)
     .fetch_one(&app.db)
@@ -840,7 +895,6 @@ async fn reset_auth_disconnects_github_and_increments_auth_version() {
     assert_eq!(
         user,
         (
-            None,
             None,
             None,
             2,
@@ -971,7 +1025,7 @@ async fn reset_auth_rolls_back_disconnection_when_token_insert_fails() {
     let user_id = issued.user_id;
     let original_updated_at = "2025-02-03T04:05:06.000000000Z";
     sqlx::query(
-        "UPDATE users SET invite_code = 'legacy-code', github_user_id = '12345', \
+        "UPDATE users SET github_user_id = '12345', \
          github_login = 'octoguest', auth_version = 7, updated_at = ? WHERE id = ?",
     )
     .bind(original_updated_at)
@@ -988,8 +1042,8 @@ async fn reset_auth_rolls_back_disconnection_when_token_insert_fails() {
 
     assert!(reset_auth(&app.db, &user_id, Utc::now()).await.is_err());
 
-    let user: (Option<String>, Option<String>, Option<String>, i64, String) = sqlx::query_as(
-        "SELECT invite_code, github_user_id, github_login, auth_version, updated_at FROM users WHERE id = ?",
+    let user: (Option<String>, Option<String>, i64, String) = sqlx::query_as(
+        "SELECT github_user_id, github_login, auth_version, updated_at FROM users WHERE id = ?",
     )
     .bind(&user_id)
     .fetch_one(&app.db)
@@ -998,7 +1052,6 @@ async fn reset_auth_rolls_back_disconnection_when_token_insert_fails() {
     assert_eq!(
         user,
         (
-            Some("legacy-code".into()),
             Some("12345".into()),
             Some("octoguest".into()),
             7,
@@ -1099,38 +1152,14 @@ async fn invitation_and_reset_commands_do_not_require_github_credentials() {
     assert_eq!(stdout.matches("/recover?token=").count(), 1);
 }
 
-#[tokio::test]
-async fn deprecated_create_user_alias_ignores_email_and_issues_an_invitation() {
+#[test]
+fn cli_rejects_removed_create_user_alias() {
     let database = FileDatabase::new("cli");
+    let output = run_cli(&database, &["create-user", "Legacy Guest"]);
 
-    let output = run_cli(
-        &database,
-        &["create-user", "Legacy Guest", "ignored@example.com"],
-    );
-
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(stdout.matches("/recover?token=").count(), 1);
-    assert!(stderr.contains("deprecated"));
-    assert!(stderr.contains("email is ignored"));
-
-    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&database.url()).unwrap();
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
-    let email: Option<String> =
-        sqlx::query_scalar("SELECT email FROM users WHERE name = 'Legacy Guest'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(email, None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown command: create-user"));
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
@@ -1143,5 +1172,6 @@ fn cli_help_names_connection_arguments_and_four_hour_expiry() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("invite-user <name>"));
     assert!(stdout.contains("reset-auth <user-id>"));
+    assert!(!stdout.contains("create-user"));
     assert!(stdout.contains("four hours"));
 }

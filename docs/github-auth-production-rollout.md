@@ -1,12 +1,9 @@
 # GitHub authentication production rollout
 
-The GitHub-auth implementation is complete in this repository. This runbook covers
-the operational work that remains before it can serve production traffic at
-`https://interne.honkytonk.in`.
-
-Keep `GITHUB_SIGNUP_MODE=closed` throughout the rollout. Do not switch to public
-signup until the existing account has been connected and the production smoke test
-passes.
+Historical runbook for the transition to GitHub sign-in at
+`https://interne.honkytonk.in`. The rollout is complete and the legacy invite-code
+login no longer exists. Use the [README](../README.md#deployment) for current
+deployment guidance.
 
 ## Completion checklist
 
@@ -325,10 +322,3 @@ Before the existing account is connected, rollback is the prior application imag
 plus the verified pre-deploy database archive. After GitHub is connected and the
 legacy invite is consumed, prefer fixing forward. Restoring the old archive after
 new writes would discard those writes and re-enable the old invite credential.
-
-## After rollout
-
-Keep signup closed unless public registration is deliberately approved. Once every
-legacy user is connected and the migration window has ended, follow the deferred
-cleanup in the design and implementation plan to remove invite-code login and its
-deprecated compatibility surface. Invitation and recovery links remain supported.

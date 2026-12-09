@@ -10,28 +10,21 @@ use serde::{Deserialize, Serialize};
 use tower_sessions::Session;
 
 use crate::AppState;
-use crate::connection_tokens::{ConnectionClaim, ConnectionPurpose};
+use crate::connection_tokens::ConnectionClaim;
 use crate::github::GitHubProfile;
 use crate::models::User;
 
 const USER_ID_KEY: &str = "user_id";
 const AUTH_VERSION_KEY: &str = "auth_version";
-const OAUTH_ATTEMPT_KEY: &str = "oauth_attempt";
-const MIGRATION_SESSION_KEY: &str = "migration_session";
-const PENDING_CONNECTION_KEY: &str = "pending_connection";
+// In-progress flows from before invite-code retirement must restart.
+const OAUTH_ATTEMPT_KEY: &str = "github_oauth_attempt";
+const PENDING_CONNECTION_KEY: &str = "token_pending_connection";
 const CONNECTION_CLAIM_KEY: &str = "connection_claim";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OAuthPurpose {
     Login,
-    Link {
-        user_id: String,
-    },
-    ConnectionToken {
-        token_id: String,
-        user_id: String,
-        purpose: ConnectionPurpose,
-    },
+    ConnectionToken(ConnectionClaim),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,48 +36,17 @@ pub struct OAuthAttempt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MigrationSession {
-    pub user_id: String,
-    pub expires_at: i64,
-}
-
-impl MigrationSession {
-    pub fn new(user_id: String, now: DateTime<Utc>) -> Self {
-        Self {
-            user_id,
-            expires_at: now.timestamp() + 1_800,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ConnectionProof {
-    LegacyInvite,
-    Token {
-        token_id: String,
-        purpose: ConnectionPurpose,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PendingConnection {
-    pub user_id: String,
+    pub claim: ConnectionClaim,
     pub github_profile: GitHubProfile,
-    pub proof: ConnectionProof,
     pub expires_at: i64,
 }
 
 impl PendingConnection {
-    pub fn new(
-        user_id: String,
-        github_profile: GitHubProfile,
-        proof: ConnectionProof,
-        now: DateTime<Utc>,
-    ) -> Self {
+    pub fn new(claim: ConnectionClaim, github_profile: GitHubProfile, now: DateTime<Utc>) -> Self {
         Self {
-            user_id,
+            claim,
             github_profile,
-            proof,
             expires_at: now.timestamp() + 600,
         }
     }
@@ -124,30 +86,6 @@ pub async fn take_oauth_attempt(
     session.remove(OAUTH_ATTEMPT_KEY).await
 }
 
-pub async fn store_migration_session(
-    session: &Session,
-    migration: &MigrationSession,
-) -> Result<(), tower_sessions::session::Error> {
-    session.remove::<String>(USER_ID_KEY).await?;
-    session.remove::<i64>(AUTH_VERSION_KEY).await?;
-    session
-        .remove::<PendingConnection>(PENDING_CONNECTION_KEY)
-        .await?;
-    session.insert(MIGRATION_SESSION_KEY, migration).await
-}
-
-pub async fn get_migration_session(
-    session: &Session,
-) -> Result<Option<MigrationSession>, tower_sessions::session::Error> {
-    session.get(MIGRATION_SESSION_KEY).await
-}
-
-pub async fn take_migration_session(
-    session: &Session,
-) -> Result<Option<MigrationSession>, tower_sessions::session::Error> {
-    session.remove(MIGRATION_SESSION_KEY).await
-}
-
 pub async fn store_pending_connection(
     session: &Session,
     pending: &PendingConnection,
@@ -163,9 +101,6 @@ pub async fn store_connection_claim(
 ) -> Result<(), tower_sessions::session::Error> {
     session.remove::<String>(USER_ID_KEY).await?;
     session.remove::<i64>(AUTH_VERSION_KEY).await?;
-    session
-        .remove::<MigrationSession>(MIGRATION_SESSION_KEY)
-        .await?;
     session
         .remove::<PendingConnection>(PENDING_CONNECTION_KEY)
         .await?;
@@ -208,15 +143,11 @@ impl FromRequestParts<AppState> for AuthUser {
             .await
             .map_err(|_| AuthRedirect)?;
 
-        let migration: Option<MigrationSession> = session
-            .get(MIGRATION_SESSION_KEY)
-            .await
-            .map_err(|_| AuthRedirect)?;
         let pending: Option<PendingConnection> = session
             .get(PENDING_CONNECTION_KEY)
             .await
             .map_err(|_| AuthRedirect)?;
-        if migration.is_some() || pending.is_some() {
+        if pending.is_some() {
             return Err(AuthRedirect);
         }
 
@@ -252,9 +183,6 @@ pub async fn login_user(
     user: &User,
 ) -> Result<(), tower_sessions::session::Error> {
     session
-        .remove::<MigrationSession>(MIGRATION_SESSION_KEY)
-        .await?;
-    session
         .remove::<PendingConnection>(PENDING_CONNECTION_KEY)
         .await?;
     session
@@ -270,43 +198,12 @@ pub async fn logout_user(session: &Session) -> Result<(), tower_sessions::sessio
 
 #[cfg(test)]
 mod tests {
-    use chrono::DateTime;
-
-    use super::{ConnectionProof, MigrationSession, PendingConnection, session_identity};
-    use crate::github::GitHubProfile;
+    use super::session_identity;
 
     #[test]
     fn missing_auth_version_rejects_a_known_user_id() {
         let identity = session_identity(Some("known-user".into()), None);
 
         assert_eq!(identity, None);
-    }
-
-    #[test]
-    fn migration_sessions_expire_after_thirty_minutes() {
-        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
-
-        let migration = MigrationSession::new("legacy-user".into(), now);
-
-        assert_eq!(migration.expires_at, 1_001_800);
-    }
-
-    #[test]
-    fn pending_connections_expire_after_ten_minutes() {
-        let now = DateTime::from_timestamp(1_000_000, 0).unwrap();
-        let profile = GitHubProfile {
-            user_id: "123".into(),
-            login: "octocat".into(),
-            name: None,
-        };
-
-        let pending = PendingConnection::new(
-            "legacy-user".into(),
-            profile,
-            ConnectionProof::LegacyInvite,
-            now,
-        );
-
-        assert_eq!(pending.expires_at, 1_000_600);
     }
 }

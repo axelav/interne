@@ -44,27 +44,6 @@ async fn main() {
                 }
                 return;
             }
-            "create-user" => {
-                if !(3..=4).contains(&args.len()) {
-                    eprintln!("Usage: interne create-user <name> [email]");
-                    std::process::exit(1);
-                }
-                eprintln!(
-                    "Warning: create-user is deprecated and will be removed; email is ignored."
-                );
-                let public_base_url = connection_base_url_or_exit();
-                match interne::cli::invite_user(&pool, &args[2], &public_base_url).await {
-                    Ok((user_id, url)) => {
-                        println!("User ID: {user_id}");
-                        println!("Invitation URL: {url}");
-                    }
-                    Err(error) => {
-                        eprintln!("Failed to invite user: {error}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
             "invite-user" => {
                 if args.len() != 3 {
                     eprintln!("Usage: interne invite-user <name>");
@@ -111,7 +90,6 @@ async fn main() {
                 println!(
                     "  reset-auth <user-id>     Reset auth and create a recovery URL (expires in four hours)"
                 );
-                println!("  create-user <name> [email]  Deprecated alias for invite-user");
                 println!("  import <file> <id>       Import legacy JSON data");
                 println!("  help                     Show this help");
                 return;

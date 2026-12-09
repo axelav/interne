@@ -223,14 +223,13 @@ mod tests {
 
         assert_eq!(url.path(), "/recover");
         assert!(url.query_pairs().any(|(key, _)| key == "token"));
-        let user: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT name, email, invite_code, github_user_id FROM users WHERE id = ?",
-        )
-        .bind(user_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(user, ("Guest".into(), None, None, None));
+        let user: (String, Option<String>, Option<String>) =
+            sqlx::query_as("SELECT name, email, github_user_id FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(user, ("Guest".into(), None, None));
     }
 
     #[tokio::test]

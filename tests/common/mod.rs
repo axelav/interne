@@ -208,26 +208,6 @@ impl TestApp {
         id
     }
 
-    pub async fn create_legacy_user(&self, name: &str) -> (String, String) {
-        let id = uuid::Uuid::new_v4().to_string();
-        let invite_code = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
-
-        sqlx::query(
-            "INSERT INTO users (id, name, invite_code, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(name)
-        .bind(&invite_code)
-        .bind(&now)
-        .bind(&now)
-        .execute(&self.db)
-        .await
-        .expect("Failed to create legacy test user");
-
-        (id, invite_code)
-    }
-
     pub async fn begin_github_login(&self) -> (String, Url) {
         self.begin_github_login_with_cookie(None).await
     }
@@ -256,39 +236,6 @@ impl TestApp {
             .expect("GitHub login start should establish or preserve a session cookie");
 
         (session_cookie, authorization_url)
-    }
-
-    pub async fn legacy_login(&self, invite_code: &str) -> String {
-        let response = self
-            .post_form("/login", &format!("invite_code={invite_code}"), None)
-            .await;
-        assert_redirect(&response, "/auth/connect");
-        cookie_from_response(
-            response
-                .headers()
-                .get("set-cookie")
-                .expect("Legacy login should establish a migration session"),
-        )
-    }
-
-    pub async fn begin_github_link(&self, cookie: &str) -> Url {
-        let response = self
-            .post_form("/auth/github/connect", "", Some(cookie))
-            .await;
-        assert!(
-            response.status().is_redirection(),
-            "GitHub link start should redirect, got {}",
-            response.status()
-        );
-        Url::parse(
-            response
-                .headers()
-                .get("location")
-                .expect("GitHub link start should have a Location header")
-                .to_str()
-                .unwrap(),
-        )
-        .expect("GitHub authorization redirect should be a valid URL")
     }
 
     pub async fn github_callback_response(
@@ -351,37 +298,13 @@ impl TestApp {
     }
 
     pub async fn expire_oauth_attempt(&self, cookie: &str) {
-        self.expire_session_value(cookie, "oauth_attempt").await;
-    }
-
-    pub async fn expire_migration_session(&self, cookie: &str) {
-        self.expire_session_value(cookie, "migration_session").await;
-    }
-
-    pub async fn expire_pending_connection(&self, cookie: &str) {
-        self.expire_session_value(cookie, "pending_connection")
+        self.expire_session_value(cookie, "github_oauth_attempt")
             .await;
     }
 
-    pub async fn retarget_migration_session(&self, cookie: &str, user_id: &str) {
-        let (_, encoded_id) = cookie
-            .split_once('=')
-            .expect("Session cookie should contain an ID");
-        let session_id =
-            Id::from_str(encoded_id).expect("Session cookie should contain a valid ID");
-        let store = SqliteStore::new(self.db.clone());
-        let mut record = store
-            .load(&session_id)
-            .await
-            .expect("Session should load")
-            .expect("Migration session should exist");
-        record
-            .data
-            .get_mut("migration_session")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("Migration session should be stored in the session")
-            .insert("user_id".into(), serde_json::json!(user_id));
-        store.save(&record).await.expect("Session should save");
+    pub async fn expire_pending_connection(&self, cookie: &str) {
+        self.expire_session_value(cookie, "token_pending_connection")
+            .await;
     }
 
     async fn expire_session_value(&self, cookie: &str, key: &str) {

@@ -459,27 +459,6 @@ button.link-button:hover {
     outline-offset: 2px;
 }
 
-.auth-divider,
-.login-divider {
-    display: flex;
-    align-items: center;
-    gap: 0.75rem;
-    margin: 1.5rem 0;
-    color: var(--gray-400);
-    font-size: 0.75rem;
-    text-align: center;
-}
-
-.auth-divider::before,
-.auth-divider::after,
-.login-divider::before,
-.login-divider::after {
-    content: "";
-    height: 1px;
-    flex: 1;
-    background: var(--gray-200);
-}
-
 .auth-status,
 .login-page > p {
     margin-bottom: 1rem;
@@ -494,10 +473,6 @@ button.link-button:hover {
 .login-page > p + form button[type="submit"] {
     width: 100%;
     text-align: center;
-}
-
-.login-error {
-    margin-top: 1rem;
 }
 
 .auth-error p {

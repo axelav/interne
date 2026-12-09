@@ -74,7 +74,7 @@ src/
 │   ├── user.rs          # User
 │   └── visit.rs         # Visit
 └── routes/
-    ├── auth.rs          # GitHub OAuth, legacy linking, and logout
+    ├── auth.rs          # GitHub sign-in, invitation, recovery, and logout
     ├── entries.rs       # CRUD, visit, availability logic
     ├── collections.rs   # CRUD, join/leave, member management
     ├── tags.rs          # tag cloud, per-tag entry views, and tag suggestions
@@ -124,7 +124,6 @@ cargo test
 interne                                   # start the web server
 interne invite-user <name>                # create a user and invitation URL
 interne reset-auth <user-id>              # reset auth and create a recovery URL
-interne create-user <name> [email]        # deprecated alias for invite-user
 interne import <file.json> <user-id>      # import entries from legacy JSON
 interne help                              # show usage
 ```
@@ -133,8 +132,7 @@ interne help                              # show usage
 and must be sent to the intended person manually. Treat either URL as a secret.
 `reset-auth` immediately logs out every session for that user and lets whoever
 holds the recovery URL attach a different GitHub identity. Keep this command
-available for emergency recovery. The deprecated `create-user` alias ignores its
-optional email argument and creates the same invitation as `invite-user`.
+available for emergency recovery.
 
 The invitation and recovery commands require `PUBLIC_BASE_URL` but do not need the
 GitHub client credentials. The web server requires the complete OAuth
@@ -195,39 +193,17 @@ default.
 
 ## Production rollout
 
-Use the [GitHub authentication production rollout runbook](docs/github-auth-production-rollout.md)
-for the gated deployment, backup, proxy-log verification, real-provider smoke
-test, and rollback procedure.
+Back up the SQLite database before upgrading. The migration that removes user
+invite codes also makes the previous application version incompatible with the
+upgraded database. The [original GitHub authentication rollout runbook](docs/github-auth-production-rollout.md)
+is a historical record of the transition, not the procedure for new deployments.
 
-1. Back up the SQLite database.
-2. Configure the production OAuth app with the exact homepage and callback above,
-   leaving scopes blank.
-3. Pass `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
-   `PUBLIC_BASE_URL=https://interne.honkytonk.in`, and
-   `GITHUB_SIGNUP_MODE=closed` to the deployed service. The sibling
-   `honkytonk-infra` repository must be updated separately; do not commit the
-   client secret there.
-4. Deploy the application and migrations in closed mode.
-5. Use the existing invite code once to connect the GitHub account `axelav`.
-6. Log out, sign in with GitHub, and verify that the same existing entries appear.
-7. Retain `interne reset-auth <user-id>` for emergencies. Verify that the command
-   is available without resetting the production account during rollout.
-
-## Legacy cleanup
-
-Invite-code login and `create-user` remain temporarily for migration. After every
-existing user has connected GitHub, a follow-up change can remove the legacy
-invite-code route and conditional form, the Rust model field, the SQLite column,
-and the deprecated `create-user` alias. Invitation and recovery continue through
-single-use connection URLs.
-
-## Future Work
-
-- [ ] Remove the legacy invite-code route, UI, Rust model field, SQLite column, and deprecated `create-user` alias after all existing users have connected GitHub.
+Existing users sign in directly with GitHub. If an account still needs a GitHub
+identity, use `interne reset-auth <user-id>` and send the recovery URL privately.
 
 ## Data Model
 
-- **users** — GitHub identity plus a temporary nullable legacy invite code; no passwords
+- **users** — GitHub identity and session revocation version; no passwords
 - **entries** — URLs with title, description, duration/interval for spaced repetition
 - **visits** — full history of entry views per user
 - **collections** — shared groups of entries with invite codes
