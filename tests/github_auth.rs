@@ -298,25 +298,7 @@ async fn github_login_refreshes_display_username() {
 }
 
 #[tokio::test]
-async fn provider_failure_shows_safe_error() {
-    let app = TestApp::new().await;
-    let (cookie, authorization_url) = app.begin_github_login().await;
-    let state = query_parameters(&authorization_url)["state"].clone();
-    app.github
-        .error_for_code("sensitive-code", GitHubError::ProfileFetch);
-
-    let response = app
-        .get(&callback_uri("sensitive-code", &state), Some(&cookie))
-        .await;
-    let body = callback_body(response).await;
-    assert!(body.contains("couldn’t complete GitHub sign-in"));
-    assert!(!body.contains("sensitive-code"));
-    assert!(!body.contains("GitHub profile fetch failed"));
-    assert!(!body.contains("ProfileFetch"));
-}
-
-#[tokio::test]
-async fn provider_failure_logs_safe_stage_without_oauth_code() {
+async fn provider_failure_shows_safe_error_and_logs_only_the_stage() {
     let app = TestApp::new().await;
     let (cookie, authorization_url) = app.begin_github_login().await;
     let state = query_parameters(&authorization_url)["state"].clone();
@@ -329,6 +311,9 @@ async fn provider_failure_logs_safe_stage_without_oauth_code() {
     let body = callback_body(response).await;
 
     assert!(body.contains("couldn’t complete GitHub sign-in"));
+    assert!(!body.contains(hostile_code));
+    assert!(!body.contains("GitHub profile fetch failed"));
+    assert!(!body.contains("ProfileFetch"));
     assert!(logs.contains("GitHub profile fetch failed"));
     assert!(logs.contains("OAuth callback exchange failed"));
     assert!(!logs.contains(hostile_code));

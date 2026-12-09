@@ -242,10 +242,20 @@ async fn tag_search_only_offers_names_that_the_form_can_save() {
 #[tokio::test]
 async fn tag_search_requires_a_full_session() {
     let app = TestApp::new().await;
-    let (_, invite_code) = app.create_legacy_user("Legacy User").await;
-    let migration_cookie = app.legacy_login(&invite_code).await;
+    let invitation =
+        interne::connection_tokens::issue_invitation(&app.db, "Invited", chrono::Utc::now())
+            .await
+            .unwrap();
+    let entry = app
+        .get(
+            &format!("/recover?token={}", invitation.plaintext_token),
+            None,
+        )
+        .await;
+    common::assert_redirect(&entry, "/auth/github/recover");
+    let claim_cookie = common::cookie_from_response(&entry.headers()["set-cookie"]);
 
-    for cookie in [None, Some(migration_cookie.as_str())] {
+    for cookie in [None, Some(claim_cookie.as_str())] {
         let resp = app.post_form("/api/tags/search", "q=r", cookie).await;
         common::assert_redirect(&resp, "/login");
     }

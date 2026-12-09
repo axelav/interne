@@ -123,14 +123,15 @@ async fn dropping_user_invite_codes_preserves_accounts_and_related_rows() {
          VALUES
             ('linked', 'Axel', 'axel@example.com', NULL, '321', 'axelav', 7, '2025-01-02T03:04:05Z', '2026-06-07T08:09:10Z'),
             ('legacy', 'Unlinked', NULL, 'legacy-code', NULL, NULL, 1, '2025-01-02T03:04:05Z', '2025-01-02T03:04:05Z');
-         INSERT INTO collections (id, owner_id, name, invite_code)
-            VALUES ('collection', 'linked', 'Reading', 'collection-code');
-         INSERT INTO collection_members (collection_id, user_id)
-            VALUES ('collection', 'legacy');
-         INSERT INTO entries (id, user_id, collection_id, url, title, duration, interval)
-            VALUES ('entry', 'linked', 'collection', 'https://example.com', 'Example', 1, 'days');
-         INSERT INTO visits (id, entry_id, user_id) VALUES ('visit', 'entry', 'legacy');
-         INSERT INTO tags (id, name) VALUES ('tag', 'rust');
+         INSERT INTO collections (id, owner_id, name, invite_code, created_at, updated_at)
+            VALUES ('collection', 'linked', 'Reading', 'collection-code', '2025-01-02T03:04:05Z', '2025-01-02T03:04:05Z');
+         INSERT INTO collection_members (collection_id, user_id, joined_at)
+            VALUES ('collection', 'legacy', '2025-01-02T03:04:05Z');
+         INSERT INTO entries (id, user_id, collection_id, url, title, duration, interval, created_at, updated_at)
+            VALUES ('entry', 'linked', 'collection', 'https://example.com', 'Example', 1, 'days', '2025-01-02T03:04:05Z', '2025-01-02T03:04:05Z');
+         INSERT INTO visits (id, entry_id, user_id, visited_at)
+            VALUES ('visit', 'entry', 'legacy', '2025-01-02T03:04:05Z');
+         INSERT INTO tags (id, name, created_at) VALUES ('tag', 'rust', '2025-01-02T03:04:05Z');
          INSERT INTO entry_tags (entry_id, tag_id) VALUES ('entry', 'tag');
          INSERT INTO auth_connection_tokens (id, user_id, token_hash, purpose, created_at, expires_at)
             VALUES ('token', 'legacy', 'hash', 'recovery', '2026-06-07T08:09:10Z', '2026-06-07T12:09:10Z');",
