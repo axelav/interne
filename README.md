@@ -194,7 +194,7 @@ webmaster@honkytonk.in for an invite.” Create their account and URL with
 To enable suggestions, set `OPENAI_API_KEY` in the server environment (or local
 `.env`) and restart Interne. For Compose, supply it through the deployment’s
 existing secret mechanism as an environment variable. The key stays on the
-server. Interne uses OpenAI’s Responses API (`gpt-4.1-mini`) with response storage
+server. Interne uses OpenAI’s Responses API (`gpt-6-luna`) with response storage
 disabled. When suggesting tags it includes up to 100 of the reader’s most-used
 short tag names. It does not send the pasted URL as a separate field, other saved
 links, visit history, or tag names used only by other readers.
