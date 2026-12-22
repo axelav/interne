@@ -17,7 +17,7 @@ use url::Url;
 use crate::error::PageReadError;
 
 const OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
-const MODEL: &str = "gpt-4.1-mini";
+const MODEL: &str = "gpt-6-luna";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
 const MODEL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -237,6 +237,7 @@ impl LinkSuggestions {
             .header(reqwest::header::AUTHORIZATION, self.0.authorization.clone())
             .json(&ModelRequest {
                 model: MODEL,
+                reasoning: Reasoning { effort: "none" },
                 store: false,
                 max_output_tokens: 256,
                 instructions: &spec.instructions,
@@ -360,11 +361,17 @@ struct DraftInput<'a> {
 #[derive(Serialize)]
 struct ModelRequest<'a> {
     model: &'static str,
+    reasoning: Reasoning,
     store: bool,
     max_output_tokens: u16,
     instructions: &'a str,
     input: &'a str,
     text: &'a Value,
+}
+
+#[derive(Serialize)]
+struct Reasoning {
+    effort: &'static str,
 }
 
 #[derive(Deserialize)]
